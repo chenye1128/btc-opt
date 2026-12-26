@@ -29,6 +29,8 @@
   .tag.bad{color:#f6465d;border-color:#5c2020;background:#2a1414}
   .section-head{display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px}
   .section-title{font-size:14px;font-weight:700}.section-sub{font-size:12px;color:#8b949e}
+  .total-stats{background:#10141a;border:1px solid #222a35;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12.5px;color:#8b949e;display:flex;flex-wrap:wrap;gap:10px 14px}
+  .total-stats b{color:#eaecef}
   .card{background:#12161c;border:1px solid #222a35;border-radius:10px;padding:12px 14px;margin-bottom:10px;border-left:3px solid #2a3340}
   .card.long{border-left-color:#2ebd85}.card.short{border-left-color:#f6465d}.card.pending{border-left-color:#58a6ff}
   .card-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
@@ -46,11 +48,7 @@
   .reason-list li{font-size:12.5px;line-height:1.75;color:#d1d4dc;padding-left:18px;position:relative}
   .reason-list li::before{content:"✓";position:absolute;left:0;color:#58a6ff}
   .reason-list li .plus{color:#f0b90b}
-  .range-box{background:#10141a;border:1px solid #222a35;border-radius:10px;padding:10px 12px;margin-bottom:12px}
-  .range-title{font-size:13px;color:#58a6ff;font-weight:700;margin-bottom:8px;display:flex;justify-content:space-between}
-  .range-title span{color:#8b949e;font-weight:400;font-size:12px}
-  .range-stats{font-size:12px;color:#8b949e;margin-top:8px;padding-top:8px;border-top:1px solid #222a35;display:flex;flex-wrap:wrap;gap:10px}
-  .range-stats b{color:#eaecef}.winrate{color:#2ebd85;font-weight:700}.profit{color:#2ebd85;font-weight:700}.loss{color:#f6465d;font-weight:700}
+  .winrate{color:#2ebd85;font-weight:700}.profit{color:#2ebd85;font-weight:700}.loss{color:#f6465d;font-weight:700}
   .empty{color:#8b949e;text-align:center;padding:16px 0;font-size:12px}
   .footer-note{margin-top:16px;font-size:11px;color:#5b6470;line-height:1.7}
   @media(max-width:520px){.ind-grid{grid-template-columns:1fr 1fr}}
@@ -95,13 +93,14 @@
   <div id="pendingCards"></div>
 
   <div class="section-head">
-    <div class="section-title">开单记录 · 2小时区间对比</div>
-    <div class="section-sub" id="totalCount">共 0 条</div>
+    <div class="section-title">历史开单记录（全部汇总）</div>
+    <div class="section-sub" id="totalCount">共 0 条已结算</div>
   </div>
-  <div id="rangeList"></div>
+  <div class="total-stats" id="totalStats"></div>
+  <div id="historyList"></div>
 
   <div class="footer-note">
-    数据源：币安 BTCUSDT 1m/5m/15m/1h K线。保留14分框架，增加强确认、趋势动态门槛、追价过滤、连续亏损谨慎期。仅作策略演示，不构成投资建议。
+    数据源：币安 BTCUSDT 永续 fapi/fstream 1m/5m/15m/1h K线。保留14分框架，增加强确认、趋势动态门槛、追价过滤、连续亏损谨慎期。仅作策略演示，不构成投资建议。
   </div>
 </div>
 
@@ -234,7 +233,6 @@ function scoreSignal(type, candle, ind) {
   let score = 0;
   let strongConfirm = false;
 
-  const body = Math.abs(close - open);
   const range = Math.max(candle.high - candle.low, 1e-9);
   const lowerWick = Math.min(open, close) - candle.low;
   const upperWick = candle.high - Math.max(open, close);
@@ -260,7 +258,6 @@ function scoreSignal(type, candle, ind) {
     if (volRatio >= 1.2) { score += 1; reasons.push({ t:`成交量放大 ${volRatio.toFixed(1)}x`, p:'+1' }); }
     if (close > open) { score += 1; reasons.push({ t:'K线实体收阳确认', p:'+1' }); }
 
-    // 强确认补充
     if (!strongConfirm && volRatio >= 1.2 && sr && Math.abs(close - sr.support) / sr.support <= 0.0012 && lowerWick / range >= 0.3) {
       strongConfirm = true;
     }
@@ -306,7 +303,6 @@ function evaluateThreshold(type, baseScore, ind, strongConfirm) {
 
   if (state.cautious) { need += 0.5; notes.push('连亏谨慎期 +0.5'); }
 
-  // 追价过滤：偏离过大
   const atr = ind.atr || 1;
   let chase = false;
   if (type === 'long' && ind.boll && ind.close < ind.boll.mid && (ind.boll.mid - ind.close) > atr * 1.2) chase = true;
@@ -424,20 +420,6 @@ function tryCreateSignal(candle) {
   renderAll();
 }
 
-function getTwoHourRange(ts) {
-  const d = new Date(ts);
-  const h = d.getHours();
-  const start = Math.floor(h / 2) * 2;
-  const end = start + 2;
-  const p = n => String(n).padStart(2, '0');
-  return {
-    key: `${d.getFullYear()}-${d.getMonth()+1}-${d.getDate()}-${start}`,
-    label: `${p(start)}:00 - ${end === 24 ? '24' : p(end)}:00`,
-    startTs: new Date(d.getFullYear(), d.getMonth(), d.getDate(), start, 0, 0).getTime(),
-    endTs: new Date(d.getFullYear(), d.getMonth(), d.getDate(), end, 0, 0).getTime()
-  };
-}
-
 function cardHtml(s, isPending) {
   const isShort = s.type === 'short';
   const dirText = isShort ? '做空 ↓' : '做多 ↑';
@@ -504,49 +486,33 @@ function renderPending() {
   box.innerHTML = list.map(s => cardHtml(s, true)).join('');
 }
 
-function renderRanges() {
-  const box = $('rangeList');
-  $('totalCount').textContent = `共 ${state.signals.length} 条`;
-  if (!state.signals.length) {
-    box.innerHTML = `<div class="card"><div class="empty">暂无开单记录</div></div>`;
+function renderHistory() {
+  const box = $('historyList');
+  const statsBox = $('totalStats');
+  const settled = state.signals.filter(s => s.settled);
+  $('totalCount').textContent = `共 ${settled.length} 条已结算`;
+
+  const win = settled.filter(x => x.result === 'win').length;
+  const lose = settled.filter(x => x.result === 'lose').length;
+  const flat = settled.filter(x => x.result === 'flat').length;
+  const total = settled.length;
+  const rate = total ? ((win / total) * 100).toFixed(1) : '0.0';
+  const profit = settled.reduce((a, x) => a + (x.pnl || 0), 0);
+
+  if (statsBox) {
+    statsBox.innerHTML = `<span>已结算 <b>${total}</b> 单</span>
+      <span>赢 <b style="color:#2ebd85;">${win}</b></span>
+      <span>输 <b style="color:#f6465d;">${lose}</b></span>
+      <span>平 <b>${flat}</b></span>
+      <span>总胜率 <b class="winrate">${rate}%</b></span>
+      <span>总盈亏 <b class="${profit>=0?'profit':'loss'}">${profit>=0?'+':''}${profit.toFixed(2)}</b></span>`;
+  }
+
+  if (!settled.length) {
+    box.innerHTML = `<div class="card"><div class="empty">暂无已结算开单记录</div></div>`;
     return;
   }
-
-  const groups = new Map();
-  for (const s of state.signals) {
-    const r = getTwoHourRange(s.openTime);
-    if (!groups.has(r.key)) groups.set(r.key, { ...r, items: [] });
-    groups.get(r.key).items.push(s);
-  }
-
-  const sorted = [...groups.values()].sort((a, b) => b.startTs - a.startTs);
-  const now = Date.now();
-
-  box.innerHTML = sorted.map(g => {
-    const isCurrent = now >= g.startTs && now < g.endTs;
-    const settled = g.items.filter(x => x.settled);
-    const win = settled.filter(x => x.result === 'win').length;
-    const lose = settled.filter(x => x.result === 'lose').length;
-    const flat = settled.filter(x => x.result === 'flat').length;
-    const total = settled.length;
-    const rate = total ? ((win / total) * 100).toFixed(1) : '0.0';
-    const profit = settled.reduce((a, x) => a + (x.pnl || 0), 0);
-
-    const cards = g.items.map(x => cardHtml(x, !x.settled)).join('');
-
-    return `<div class="range-box">
-      <div class="range-title">${g.label} · ${isCurrent ? '当前区间' : '上一区间'}<span>共 ${g.items.length} 单</span></div>
-      ${cards}
-      <div class="range-stats">
-        <span>共 <b>${total}</b> 单</span>
-        <span>赢 <b style="color:#2ebd85;">${win}</b></span>
-        <span>输 <b style="color:#f6465d;">${lose}</b></span>
-        <span>平 <b>${flat}</b></span>
-        <span>胜率 <b class="winrate">${rate}%</b></span>
-        <span>盈亏 <b class="${profit>=0?'profit':'loss'}">${profit>=0?'+':''}${profit.toFixed(2)}</b></span>
-      </div>
-    </div>`;
-  }).join('');
+  box.innerHTML = settled.map(s => cardHtml(s, false)).join('');
 }
 
 function renderIndicatorsUI(candle) {
@@ -563,11 +529,11 @@ function renderIndicatorsUI(candle) {
 function renderAll() {
   renderPreview();
   renderPending();
-  renderRanges();
+  renderHistory();
 }
 
 function connect1m() {
-  const ws = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@kline_1m');
+  const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_1m');
   state.ws1m = ws;
   ws.onopen = () => { $('liveText').textContent = '实时监测中'; $('liveDot').classList.remove('off'); };
   ws.onmessage = ev => {
@@ -611,7 +577,7 @@ function connect1m() {
 }
 
 function connect5m() {
-  const ws = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@kline_5m');
+  const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_5m');
   state.ws5m = ws;
   ws.onmessage = ev => {
     const msg = JSON.parse(ev.data);
@@ -623,7 +589,7 @@ function connect5m() {
   ws.onclose = () => setTimeout(connect5m, 3000);
 }
 function connect15m() {
-  const ws = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@kline_15m');
+  const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_15m');
   state.ws15m = ws;
   ws.onmessage = ev => {
     const msg = JSON.parse(ev.data);
@@ -635,7 +601,7 @@ function connect15m() {
   ws.onclose = () => setTimeout(connect15m, 3000);
 }
 function connect1h() {
-  const ws = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@kline_1h');
+  const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_1h');
   state.ws1h = ws;
   ws.onmessage = ev => {
     const msg = JSON.parse(ev.data);
@@ -649,7 +615,7 @@ function connect1h() {
 
 async function restFallback() {
   try {
-    const r1 = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=3');
+    const r1 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=3');
     const d1 = await r1.json();
     if (Array.isArray(d1) && d1.length) {
       const lastClosed = d1[d1.length - 2];
@@ -677,7 +643,7 @@ async function init() {
   renderAll();
 
   try {
-    const r1 = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=120');
+    const r1 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=120');
     const d1 = await r1.json();
     state.candles = d1.map(d => ({ openTime:d[0], closeTime:d[6], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
     if (state.candles.length) {
@@ -689,25 +655,25 @@ async function init() {
   } catch (e) {}
 
   try {
-    const r5 = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=60');
+    const r5 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=5m&limit=60');
     const d5 = await r5.json();
     state.candles5m = d5.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
 
   try {
-    const r15 = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=60');
+    const r15 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=15m&limit=60');
     const d15 = await r15.json();
     state.candles15m = d15.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
 
   try {
-    const r1h = await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=60');
+    const r1h = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1h&limit=60');
     const d1h = await r1h.json();
     state.candles1h = d1h.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
 
   try {
-    const rt = await fetch('https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT');
+    const rt = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=BTCUSDT');
     const t = await rt.json();
     $('high24').textContent = fmt2(t.highPrice);
     $('low24').textContent = fmt2(t.lowPrice);
