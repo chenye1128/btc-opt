@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>币安 BTC 10分钟事件合约 · 折中优化版</title>
+<title>币安 BTC 10分钟事件合约 · 折中优化版 v3-fast</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0b0e11;color:#eaecef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px}
@@ -57,7 +57,7 @@
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="title">币安 <span>BTCUSDT</span> · 10分钟事件合约 折中优化版</div>
+    <div class="title">币安 <span>BTCUSDT</span> · 10分钟事件合约 折中优化版 <span style="font-size:11px;color:#8b949e;">v3-fast</span></div>
     <div class="live"><div class="dot" id="liveDot"></div><span id="liveText">连接中...</span></div>
   </div>
 
@@ -67,6 +67,9 @@
       <div class="change" id="change">--</div>
     </div>
     <div class="meta">
+      <div>永续最新价: <b id="lastPrice">--</b></div>
+      <div>标记价: <b id="markPrice">--</b></div>
+      <div>指数价: <b id="indexPrice">--</b></div>
       <div>最新K线: <b id="klineTime">--</b></div>
       <div>24h高: <b id="high24">--</b></div>
       <div>24h低: <b id="low24">--</b></div>
@@ -100,7 +103,7 @@
   <div id="historyList"></div>
 
   <div class="footer-note">
-    数据源：币安 BTCUSDT 永续 fapi/fstream 1m/5m/15m/1h K线。保留14分框架，增加强确认、趋势动态门槛、追价过滤、连续亏损谨慎期。仅作策略演示，不构成投资建议。
+    数据源：币安 BTCUSDT 永续 fapi/fstream 逐笔成交 aggTrade + 标记价 markPrice + 1m/5m/15m/1h K线。保留14分框架与合并总历史统计。仅作策略演示，不构成投资建议。
   </div>
 </div>
 
@@ -112,14 +115,13 @@ const BOLL_PERIOD = 20, BOLL_MULT = 2, RSI_PERIOD = 14, KDJ_PERIOD = 9;
 const state = {
   candles: [], candles5m: [], candles15m: [], candles1h: [],
   current: null, price: null,
+  markPrice: null, indexPrice: null, lastTradePrice: null,
   signals: [],
   lastSignalCandle: 0,
   lastPreview: null,
   ws1m: null, ws5m: null, ws15m: null, ws1h: null,
-  reconnectTimer: null,
-  restTimer: null,
-  lastRest5m: 0,
-  cautious: false
+  wsFast: null, reconnectTimer: null, restTimer: null,
+  lastRest5m: 0, cautious: false, lastMsgTime: 0
 };
 
 const $ = id => document.getElementById(id);
@@ -232,7 +234,6 @@ function scoreSignal(type, candle, ind) {
   const reasons = [];
   let score = 0;
   let strongConfirm = false;
-
   const range = Math.max(candle.high - candle.low, 1e-9);
   const lowerWick = Math.min(open, close) - candle.low;
   const upperWick = candle.high - Math.max(open, close);
@@ -286,37 +287,29 @@ function scoreSignal(type, candle, ind) {
       strongConfirm = true;
     }
   }
-
   return { score, reasons, strongConfirm };
 }
 
 function evaluateThreshold(type, baseScore, ind, strongConfirm) {
   let need = 6.0;
   const notes = [];
-
   if (!strongConfirm) { need += 1.0; notes.push('无强确认 +1.0门槛'); }
-
   const against15 = (type === 'long' && ind.trend15 === 'short') || (type === 'short' && ind.trend15 === 'long');
   const against1h = (type === 'long' && ind.trend1h === 'short') || (type === 'short' && ind.trend1h === 'long');
   if (against15) { need += 0.5; notes.push('逆15m趋势 +0.5'); }
   if (against15 && against1h) { need += 0.5; notes.push('同时逆1h趋势 +0.5'); }
-
   if (state.cautious) { need += 0.5; notes.push('连亏谨慎期 +0.5'); }
-
   const atr = ind.atr || 1;
   let chase = false;
   if (type === 'long' && ind.boll && ind.close < ind.boll.mid && (ind.boll.mid - ind.close) > atr * 1.2) chase = true;
   if (type === 'short' && ind.boll && ind.close > ind.boll.mid && (ind.close - ind.boll.mid) > atr * 1.2) chase = true;
   if (chase) { need += 0.5; notes.push('追价风险 +0.5'); }
-
   return { need, notes };
 }
 
 function loadHistory() {
-  try {
-    const raw = localStorage.getItem(HISTORY_KEY);
-    if (raw) state.signals = JSON.parse(raw);
-  } catch (e) { state.signals = []; }
+  try { const raw = localStorage.getItem(HISTORY_KEY); if (raw) state.signals = JSON.parse(raw); }
+  catch (e) { state.signals = []; }
   updateCautious();
 }
 function saveHistory() {
@@ -324,8 +317,7 @@ function saveHistory() {
 }
 function updateCautious() {
   const settled = state.signals.filter(s => s.settled).slice(0, 2);
-  if (settled.length >= 2 && settled.every(s => s.result === 'lose')) state.cautious = true;
-  else state.cautious = false;
+  state.cautious = settled.length >= 2 && settled.every(s => s.result === 'lose');
 }
 
 function settleSignals() {
@@ -344,48 +336,30 @@ function settleSignals() {
       changed = true;
     }
   }
-  if (changed) {
-    updateCautious();
-    saveHistory();
-    renderAll();
-  }
+  if (changed) { updateCautious(); saveHistory(); renderAll(); }
 }
 
 function tryCreateSignal(candle) {
   if (state.candles.length < 35) return;
   const ind = buildIndicators(candle);
   if (!ind.boll || ind.rsi === null || !ind.kdj || !ind.sr) return;
-
   const ls = scoreSignal('long', candle, ind);
   const ss = scoreSignal('short', candle, ind);
   const lTh = evaluateThreshold('long', ls.score, ind, ls.strongConfirm);
   const sTh = evaluateThreshold('short', ss.score, ind, ss.strongConfirm);
-
   const pType = (ls.score - lTh.need) >= (ss.score - sTh.need) ? 'long' : 'short';
   const pScore = pType === 'long' ? ls : ss;
   const pTh = pType === 'long' ? lTh : sTh;
-
-  state.lastPreview = {
-    type: pType,
-    score: pScore.score,
-    need: pTh.need,
-    notes: pTh.notes,
-    strongConfirm: pScore.strongConfirm,
-    reasons: pScore.reasons,
-    ind
-  };
+  state.lastPreview = { type: pType, score: pScore.score, need: pTh.need, notes: pTh.notes, strongConfirm: pScore.strongConfirm, reasons: pScore.reasons, ind };
   renderPreview();
 
   let type = null;
   if (ls.score >= lTh.need && ls.strongConfirm) type = 'long';
   else if (ss.score >= sTh.need && ss.strongConfirm) type = 'short';
   if (!type) return;
-
   if (candle.openTime === state.lastSignalCandle) return;
   state.lastSignalCandle = candle.openTime;
-
-  const pending = state.signals.find(s => !s.settled);
-  if (pending) return;
+  if (state.signals.find(s => !s.settled)) return;
 
   const sig = type === 'long' ? ls : ss;
   const th = type === 'long' ? lTh : sTh;
@@ -393,27 +367,12 @@ function tryCreateSignal(candle) {
   const atr = ind.atr || 1;
   const entryLow = type === 'long' ? candle.close - atr * 0.15 : candle.close - atr * 0.1;
   const entryHigh = type === 'long' ? candle.close + atr * 0.1 : candle.close + atr * 0.15;
-
   const record = {
-    id: Date.now() + Math.random(),
-    type,
-    score: sig.score,
-    need: th.need,
-    max: 14,
-    strongConfirm: sig.strongConfirm,
-    reasons: sig.reasons,
-    notes: th.notes,
-    openPrice: candle.close,
-    entryLow,
-    entryHigh,
-    openTime,
-    settleTime: openTime + 10 * 60 * 1000,
-    settlePrice: null,
-    settled: false,
-    result: null,
-    pnl: null
+    id: Date.now() + Math.random(), type, score: sig.score, need: th.need, max: 14,
+    strongConfirm: sig.strongConfirm, reasons: sig.reasons, notes: th.notes,
+    openPrice: candle.close, entryLow, entryHigh, openTime,
+    settleTime: openTime + 10 * 60 * 1000, settlePrice: null, settled: false, result: null, pnl: null
   };
-
   state.signals.unshift(record);
   if (state.signals.length > MAX_SIGNALS) state.signals.pop();
   saveHistory();
@@ -432,92 +391,52 @@ function cardHtml(s, isPending) {
   } else if (s.result === 'win') resultHtml = `<span class="win">✅ 赢</span>`;
   else if (s.result === 'lose') resultHtml = `<span class="lose">❌ 输</span>`;
   else resultHtml = `<span class="win" style="color:#f0b90b;">➖ 平</span>`;
-
   const reasonsHtml = s.reasons.map(r => `<li>${r.t}${r.p ? ` <span class="plus">(${r.p})</span>` : ''}</li>`).join('');
   const notesHtml = (s.notes && s.notes.length) ? `<div style="font-size:11.5px;color:#f0b90b;margin-top:6px;">门槛调整：${s.notes.join('；')}</div>` : '';
-
   return `<div class="card ${cls} ${isPending ? 'pending' : ''}">
-    <div class="card-head">
-      <div class="dir ${cls}">${dirText}</div>
-      <div class="score">评分 ${s.score.toFixed(1)} / 门槛 ${Number(s.need||6).toFixed(1)} · ${resultHtml}</div>
-    </div>
-    <div class="times">
-      <span class="pill open"><span class="lab">开单</span>${fmtTime(s.openTime)}</span>
-      <span class="pill settle"><span class="lab">${isPending ? '到期' : '结算'}</span>${fmtTime(s.settleTime)}</span>
-    </div>
+    <div class="card-head"><div class="dir ${cls}">${dirText}</div><div class="score">评分 ${s.score.toFixed(1)} / 门槛 ${Number(s.need||6).toFixed(1)} · ${resultHtml}</div></div>
+    <div class="times"><span class="pill open"><span class="lab">开单</span>${fmtTime(s.openTime)}</span><span class="pill settle"><span class="lab">${isPending ? '到期' : '结算'}</span>${fmtTime(s.settleTime)}</span></div>
     <div class="prices">开单价 <b>${fmt4(s.openPrice)}</b> → 结算价 <b>${s.settled ? fmt4(s.settlePrice) : '待定'}</b></div>
     <div class="prices">参考入场区：<b>${fmt4(s.entryLow)} ~ ${fmt4(s.entryHigh)}</b> ${s.strongConfirm ? '<span class="tag ok">强确认</span>' : ''}</div>
-    <div class="reason-title">✓ 开单理由（自动）：</div>
-    <ul class="reason-list">${reasonsHtml}</ul>
-    ${notesHtml}
+    <div class="reason-title">✓ 开单理由（自动）：</div><ul class="reason-list">${reasonsHtml}</ul>${notesHtml}
   </div>`;
 }
 
 function renderPreview() {
-  const el = $('previewBox');
-  const p = state.lastPreview;
+  const el = $('previewBox'), p = state.lastPreview;
   if (!p) { el.textContent = '等待满足条件的信号...'; return; }
   const dir = p.type === 'long' ? '做多' : '做空';
-  const scoreTxt = p.score.toFixed(1);
-  const needTxt = p.need.toFixed(1);
   const tags = [];
   if (p.strongConfirm) tags.push('<span class="tag ok">强确认</span>');
   else tags.push('<span class="tag warn">弱确认</span>');
   if (state.cautious) tags.push('<span class="tag bad">连亏谨慎期</span>');
   if (p.notes && p.notes.length) tags.push(`<span class="tag warn">${p.notes.join(' / ')}</span>`);
-
-  if (p.score >= p.need && p.strongConfirm) {
-    el.innerHTML = `达标信号 · <b>${dir}</b> · 评分 <b>${scoreTxt}/14</b> / 门槛 <b>${needTxt}</b> ${tags.join('')}`;
-  } else if (p.score >= 5.0) {
-    el.innerHTML = `观察/一般信号 · <b>${dir}</b> · 评分 <b>${scoreTxt}/14</b> / 需 <b>${needTxt}</b> ${tags.join('')}`;
-  } else {
-    el.innerHTML = `当前观望 · ${dir}方向评分 <b>${scoreTxt}/14</b> ${tags.join('')}`;
-  }
+  if (p.score >= p.need && p.strongConfirm) el.innerHTML = `达标信号 · <b>${dir}</b> · 评分 <b>${p.score.toFixed(1)}/14</b> / 门槛 <b>${p.need.toFixed(1)}</b> ${tags.join('')}`;
+  else if (p.score >= 5.0) el.innerHTML = `观察/一般信号 · <b>${dir}</b> · 评分 <b>${p.score.toFixed(1)}/14</b> / 需 <b>${p.need.toFixed(1)}</b> ${tags.join('')}`;
+  else el.innerHTML = `当前观望 · ${dir}方向评分 <b>${p.score.toFixed(1)}/14</b> ${tags.join('')}`;
 }
 
 function renderPending() {
-  const box = $('pendingCards');
-  const list = state.signals.filter(s => !s.settled);
+  const box = $('pendingCards'), list = state.signals.filter(s => !s.settled);
   $('pendingCount').textContent = `${list.length} 条`;
-  if (!list.length) {
-    box.innerHTML = `<div class="card"><div class="empty">当前无未结算持仓</div></div>`;
-    return;
-  }
-  box.innerHTML = list.map(s => cardHtml(s, true)).join('');
+  box.innerHTML = list.length ? list.map(s => cardHtml(s, true)).join('') : `<div class="card"><div class="empty">当前无未结算持仓</div></div>`;
 }
 
 function renderHistory() {
-  const box = $('historyList');
-  const statsBox = $('totalStats');
-  const settled = state.signals.filter(s => s.settled);
+  const box = $('historyList'), statsBox = $('totalStats'), settled = state.signals.filter(s => s.settled);
   $('totalCount').textContent = `共 ${settled.length} 条已结算`;
-
   const win = settled.filter(x => x.result === 'win').length;
   const lose = settled.filter(x => x.result === 'lose').length;
   const flat = settled.filter(x => x.result === 'flat').length;
   const total = settled.length;
   const rate = total ? ((win / total) * 100).toFixed(1) : '0.0';
   const profit = settled.reduce((a, x) => a + (x.pnl || 0), 0);
-
-  if (statsBox) {
-    statsBox.innerHTML = `<span>已结算 <b>${total}</b> 单</span>
-      <span>赢 <b style="color:#2ebd85;">${win}</b></span>
-      <span>输 <b style="color:#f6465d;">${lose}</b></span>
-      <span>平 <b>${flat}</b></span>
-      <span>总胜率 <b class="winrate">${rate}%</b></span>
-      <span>总盈亏 <b class="${profit>=0?'profit':'loss'}">${profit>=0?'+':''}${profit.toFixed(2)}</b></span>`;
-  }
-
-  if (!settled.length) {
-    box.innerHTML = `<div class="card"><div class="empty">暂无已结算开单记录</div></div>`;
-    return;
-  }
-  box.innerHTML = settled.map(s => cardHtml(s, false)).join('');
+  if (statsBox) statsBox.innerHTML = `<span>已结算 <b>${total}</b> 单</span><span>赢 <b style="color:#2ebd85;">${win}</b></span><span>输 <b style="color:#f6465d;">${lose}</b></span><span>平 <b>${flat}</b></span><span>总胜率 <b class="winrate">${rate}%</b></span><span>总盈亏 <b class="${profit>=0?'profit':'loss'}">${profit>=0?'+':''}${profit.toFixed(2)}</b></span>`;
+  box.innerHTML = settled.length ? settled.map(s => cardHtml(s, false)).join('') : `<div class="card"><div class="empty">暂无已结算开单记录</div></div>`;
 }
 
 function renderIndicatorsUI(candle) {
-  const ind = buildIndicators(candle);
-  if (!ind) return;
+  const ind = buildIndicators(candle); if (!ind) return;
   if (ind.rsi !== null) $('rsiVal').textContent = ind.rsi.toFixed(1);
   if (ind.kdj) $('kdjVal').textContent = ind.kdj.j.toFixed(1);
   if (ind.boll) $('bollVal').textContent = `${fmt2(ind.boll.upper)} / ${fmt2(ind.boll.mid)} / ${fmt2(ind.boll.lower)}`;
@@ -525,11 +444,32 @@ function renderIndicatorsUI(candle) {
   $('mtfVal').textContent = `${ind.rsi15 !== null ? ind.rsi15.toFixed(1) : '--'} / ${ind.rsi1h !== null ? ind.rsi1h.toFixed(1) : '--'}`;
   $('atrVal').textContent = `${ind.atr ? ind.atr.toFixed(2) : '--'} / ${ind.squeeze ? '挤压' : '正常'}`;
 }
+function renderAll() { renderPreview(); renderPending(); renderHistory(); }
 
-function renderAll() {
-  renderPreview();
-  renderPending();
-  renderHistory();
+function connectFastPrice() {
+  const ws = new WebSocket('wss://fstream.binance.com/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s');
+  state.wsFast = ws;
+  ws.onopen = () => { state.lastMsgTime = Date.now(); };
+  ws.onmessage = ev => {
+    let raw; try { raw = JSON.parse(ev.data); } catch (e) { return; }
+    const data = raw.data || raw;
+    state.lastMsgTime = Date.now();
+    if (data.e === 'aggTrade') {
+      state.price = parseFloat(data.p);
+      state.lastTradePrice = state.price;
+      $('price').textContent = fmt4(state.price);
+      $('lastPrice').textContent = fmt4(state.price);
+      $('lastUpdate').textContent = fmtShort(Date.now());
+      settleSignals();
+    } else if (data.e === 'markPriceUpdate') {
+      state.markPrice = parseFloat(data.p);
+      state.indexPrice = parseFloat(data.i);
+      $('markPrice').textContent = fmt4(state.markPrice);
+      $('indexPrice').textContent = fmt4(state.indexPrice);
+    }
+  };
+  ws.onclose = () => { setTimeout(connectFastPrice, 1000); };
+  ws.onerror = () => {};
 }
 
 function connect1m() {
@@ -537,20 +477,15 @@ function connect1m() {
   state.ws1m = ws;
   ws.onopen = () => { $('liveText').textContent = '实时监测中'; $('liveDot').classList.remove('off'); };
   ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (!msg.k) return;
+    const msg = JSON.parse(ev.data); if (!msg.k) return;
     const k = msg.k;
     const candle = { openTime:k.t, closeTime:k.T, open:parseFloat(k.o), high:parseFloat(k.h), low:parseFloat(k.l), close:parseFloat(k.c), volume:parseFloat(k.v), closed:k.x };
-    state.price = candle.close;
+    if (state.price === null) state.price = candle.close;
     state.current = candle;
-    $('price').textContent = fmt4(candle.close);
     const pct = ((candle.close - candle.open) / candle.open) * 100;
-    const ch = $('change');
-    ch.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
+    const ch = $('change'); ch.textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
     ch.className = 'change ' + (pct >= 0 ? 'up' : 'down');
     $('klineTime').textContent = fmtShort(candle.openTime);
-    $('lastUpdate').textContent = fmtShort(Date.now());
-
     if (candle.closed) {
       state.candles.push(candle);
       if (state.candles.length > 300) state.candles.shift();
@@ -559,29 +494,21 @@ function connect1m() {
     } else {
       const temp = state.candles.concat([candle]);
       const closes = temp.map(c => c.close);
-      const rsi = calcRSI(closes);
-      const kdj = calcKDJ(temp);
-      const boll = calcBoll(closes);
+      const rsi = calcRSI(closes), kdj = calcKDJ(temp), boll = calcBoll(closes);
       if (rsi !== null) $('rsiVal').textContent = rsi.toFixed(1);
       if (kdj) $('kdjVal').textContent = kdj.j.toFixed(1);
       if (boll) $('bollVal').textContent = `${fmt2(boll.upper)} / ${fmt2(boll.mid)} / ${fmt2(boll.lower)}`;
     }
     settleSignals();
   };
-  ws.onclose = () => {
-    $('liveDot').classList.add('off');
-    $('liveText').textContent = '重连中...';
-    clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = setTimeout(connect1m, 3000);
-  };
+  ws.onclose = () => { $('liveDot').classList.add('off'); $('liveText').textContent = '重连中...'; clearTimeout(state.reconnectTimer); state.reconnectTimer = setTimeout(connect1m, 3000); };
 }
 
 function connect5m() {
   const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_5m');
   state.ws5m = ws;
   ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (!msg.k || !msg.k.x) return;
+    const msg = JSON.parse(ev.data); if (!msg.k || !msg.k.x) return;
     const k = msg.k;
     state.candles5m.push({ openTime:k.t, open:parseFloat(k.o), high:parseFloat(k.h), low:parseFloat(k.l), close:parseFloat(k.c), volume:parseFloat(k.v), closed:true });
     if (state.candles5m.length > 120) state.candles5m.shift();
@@ -592,8 +519,7 @@ function connect15m() {
   const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_15m');
   state.ws15m = ws;
   ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (!msg.k || !msg.k.x) return;
+    const msg = JSON.parse(ev.data); if (!msg.k || !msg.k.x) return;
     const k = msg.k;
     state.candles15m.push({ openTime:k.t, open:parseFloat(k.o), high:parseFloat(k.h), low:parseFloat(k.l), close:parseFloat(k.c), volume:parseFloat(k.v), closed:true });
     if (state.candles15m.length > 120) state.candles15m.shift();
@@ -604,8 +530,7 @@ function connect1h() {
   const ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@kline_1h');
   state.ws1h = ws;
   ws.onmessage = ev => {
-    const msg = JSON.parse(ev.data);
-    if (!msg.k || !msg.k.x) return;
+    const msg = JSON.parse(ev.data); if (!msg.k || !msg.k.x) return;
     const k = msg.k;
     state.candles1h.push({ openTime:k.t, open:parseFloat(k.o), high:parseFloat(k.h), low:parseFloat(k.l), close:parseFloat(k.c), volume:parseFloat(k.v), closed:true });
     if (state.candles1h.length > 120) state.candles1h.shift();
@@ -615,11 +540,14 @@ function connect1h() {
 
 async function restFallback() {
   try {
-    const r1 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=3');
+    const [r1, rPrice, rPrem] = await Promise.all([
+      fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=3'),
+      fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT'),
+      fetch('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT')
+    ]);
     const d1 = await r1.json();
     if (Array.isArray(d1) && d1.length) {
-      const lastClosed = d1[d1.length - 2];
-      const cur = d1[d1.length - 1];
+      const lastClosed = d1[d1.length - 2], cur = d1[d1.length - 1];
       if (lastClosed && (!state.candles.length || lastClosed[0] > state.candles[state.candles.length - 1].openTime)) {
         const c = { openTime:lastClosed[0], closeTime:lastClosed[6], open:+lastClosed[1], high:+lastClosed[2], low:+lastClosed[3], close:+lastClosed[4], volume:+lastClosed[5], closed:true };
         state.candles.push(c);
@@ -627,21 +555,31 @@ async function restFallback() {
         tryCreateSignal(c);
         renderIndicatorsUI(c);
       }
-      if (cur) {
+      if (cur && (state.price === null || Date.now() - state.lastMsgTime > 4000)) {
         state.price = +cur[4];
         $('price').textContent = fmt4(state.price);
-        $('lastUpdate').textContent = fmtShort(Date.now());
+        $('lastPrice').textContent = fmt4(state.price);
       }
     }
+    const tp = await rPrice.json();
+    if (tp && tp.price) {
+      state.lastTradePrice = parseFloat(tp.price);
+      if (Date.now() - state.lastMsgTime > 4000) {
+        state.price = state.lastTradePrice;
+        $('price').textContent = fmt4(state.price);
+        $('lastPrice').textContent = fmt4(state.price);
+      }
+    }
+    const pm = await rPrem.json();
+    if (pm && pm.markPrice) { state.markPrice = parseFloat(pm.markPrice); $('markPrice').textContent = fmt4(state.markPrice); }
+    if (pm && pm.indexPrice) { state.indexPrice = parseFloat(pm.indexPrice); $('indexPrice').textContent = fmt4(state.indexPrice); }
   } catch (e) {}
   settleSignals();
   renderPending();
 }
 
 async function init() {
-  loadHistory();
-  renderAll();
-
+  loadHistory(); renderAll();
   try {
     const r1 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=120');
     const d1 = await r1.json();
@@ -650,39 +588,55 @@ async function init() {
       const last = state.candles[state.candles.length - 1];
       state.price = last.close;
       $('price').textContent = fmt4(last.close);
+      $('lastPrice').textContent = fmt4(last.close);
       renderIndicatorsUI(last);
     }
   } catch (e) {}
-
   try {
     const r5 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=5m&limit=60');
     const d5 = await r5.json();
     state.candles5m = d5.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
-
   try {
     const r15 = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=15m&limit=60');
     const d15 = await r15.json();
     state.candles15m = d15.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
-
   try {
     const r1h = await fetch('https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1h&limit=60');
     const d1h = await r1h.json();
     state.candles1h = d1h.map(d => ({ openTime:d[0], open:+d[1], high:+d[2], low:+d[3], close:+d[4], volume:+d[5], closed:true }));
   } catch (e) {}
-
   try {
     const rt = await fetch('https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=BTCUSDT');
     const t = await rt.json();
     $('high24').textContent = fmt2(t.highPrice);
     $('low24').textContent = fmt2(t.lowPrice);
   } catch (e) {}
+  try {
+    const rp = await fetch('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT');
+    const p = await rp.json();
+    if (p && p.markPrice) { state.markPrice = parseFloat(p.markPrice); $('markPrice').textContent = fmt4(state.markPrice); }
+    if (p && p.indexPrice) { state.indexPrice = parseFloat(p.indexPrice); $('indexPrice').textContent = fmt4(state.indexPrice); }
+  } catch (e) {}
 
+  connectFastPrice();
   connect1m(); connect5m(); connect15m(); connect1h();
+
   if (state.restTimer) clearInterval(state.restTimer);
   state.restTimer = setInterval(restFallback, 2000);
   setInterval(() => { settleSignals(); renderPending(); }, 1000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      restFallback();
+      if (!state.wsFast || state.wsFast.readyState > 1) connectFastPrice();
+      if (!state.ws1m || state.ws1m.readyState > 1) connect1m();
+      if (!state.ws5m || state.ws5m.readyState > 1) connect5m();
+      if (!state.ws15m || state.ws15m.readyState > 1) connect15m();
+      if (!state.ws1h || state.ws1h.readyState > 1) connect1h();
+    }
+  });
 }
 init();
 </script>
