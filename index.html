@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>币安 BTC 10分钟事件合约 · 折中优化版 v3-fast</title>
+<title>币安 BTC 10分钟事件合约 · 折中优化版 v4</title>
 <style>
   *{box-sizing:border-box}
   body{margin:0;background:#0b0e11;color:#eaecef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px}
@@ -57,7 +57,7 @@
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="title">币安 <span>BTCUSDT</span> · 10分钟事件合约 折中优化版 <span style="font-size:11px;color:#8b949e;">v3-fast</span></div>
+    <div class="title">币安 <span>BTCUSDT</span> · 10分钟事件合约 折中优化版 <span style="font-size:11px;color:#8b949e;">v4</span></div>
     <div class="live"><div class="dot" id="liveDot"></div><span id="liveText">连接中...</span></div>
   </div>
 
@@ -82,7 +82,7 @@
     <div class="ind-card"><div class="ind-label">1m RSI(14)</div><div class="ind-value" id="rsiVal">--</div></div>
     <div class="ind-card"><div class="ind-label">1m KDJ (J值)</div><div class="ind-value" id="kdjVal">--</div></div>
     <div class="ind-card"><div class="ind-label">布林带 上/中/下</div><div class="ind-value" id="bollVal" style="font-size:12px">--</div></div>
-    <div class="ind-card"><div class="ind-label">15m趋势 / 1h趋势</div><div class="ind-value" id="trendVal" style="font-size:12px">--</div></div>
+    <div class="ind-card"><div class="ind-label">1m趋势 / 15m / 1h</div><div class="ind-value" id="trendVal" style="font-size:12px">--</div></div>
     <div class="ind-card"><div class="ind-label">15m RSI / 1h RSI</div><div class="ind-value" id="mtfVal" style="font-size:12px">--</div></div>
     <div class="ind-card"><div class="ind-label">ATR / 布林挤压</div><div class="ind-value" id="atrVal" style="font-size:12px">--</div></div>
   </div>
@@ -103,12 +103,12 @@
   <div id="historyList"></div>
 
   <div class="footer-note">
-    数据源：币安 BTCUSDT 永续 fapi/fstream 逐笔成交 aggTrade + 标记价 markPrice + 1m/5m/15m/1h K线。保留14分框架与合并总历史统计。仅作策略演示，不构成投资建议。
+    数据源：币安 BTCUSDT 永续 fapi/fstream 逐笔成交 aggTrade + 标记价 markPrice + 1m/5m/15m/1h K线。v4：1m均线过滤、布林收回确认、5m RSI拐头语义、连亏暂停、标记价结算。仅作策略演示，不构成投资建议。
   </div>
 </div>
 
 <script>
-const HISTORY_KEY = 'btc_event_scored_history_opt_v1';
+const HISTORY_KEY = 'btc_event_scored_history_opt_v2';
 const MAX_SIGNALS = 300;
 const BOLL_PERIOD = 20, BOLL_MULT = 2, RSI_PERIOD = 14, KDJ_PERIOD = 9;
 
@@ -121,7 +121,8 @@ const state = {
   lastPreview: null,
   ws1m: null, ws5m: null, ws15m: null, ws1h: null,
   wsFast: null, reconnectTimer: null, restTimer: null,
-  lastRest5m: 0, cautious: false, lastMsgTime: 0
+  lastRest5m: 0, lastMsgTime: 0,
+  cautious: false, lossStreak: 0, pausedUntil: 0
 };
 
 const $ = id => document.getElementById(id);
@@ -220,16 +221,26 @@ function buildIndicators(candle) {
   const atr = calcATR(state.candles, 14);
   const volAvg = state.candles.length >= 21 ? state.candles.slice(-21, -1).reduce((a, c) => a + c.volume, 0) / 20 : null;
   const volRatio = volAvg ? candle.volume / volAvg : 0;
-  const rsi5 = state.candles5m.length >= 15 ? calcRSI(state.candles5m.map(c => c.close)) : null;
+  const ma7 = closes.length >= 7 ? closes.slice(-7).reduce((a,b)=>a+b,0)/7 : null;
+  const ma25 = closes.length >= 25 ? closes.slice(-25).reduce((a,b)=>a+b,0)/25 : null;
+  const ma99 = closes.length >= 99 ? closes.slice(-99).reduce((a,b)=>a+b,0)/99 : null;
+  let trend1m = 'flat';
+  if (ma7 !== null && ma25 !== null && ma99 !== null) {
+    if (ma7 > ma25 && ma25 > ma99 && candle.close > ma99) trend1m = 'long';
+    else if (ma7 < ma25 && ma25 < ma99 && candle.close < ma99) trend1m = 'short';
+  }
+  const closes5 = state.candles5m.map(c => c.close);
+  const rsi5 = closes5.length >= 15 ? calcRSI(closes5) : null;
+  const rsi5Prev = closes5.length >= 16 ? calcRSI(closes5.slice(0, -1)) : null;
   const rsi15 = state.candles15m.length >= 15 ? calcRSI(state.candles15m.map(c => c.close)) : null;
   const rsi1h = state.candles1h.length >= 15 ? calcRSI(state.candles1h.map(c => c.close)) : null;
   const trend15 = calcTrend(state.candles15m);
   const trend1h = calcTrend(state.candles1h);
-  return { boll, rsi, kdj, sr, squeeze, atr, volRatio, rsi5, rsi15, rsi1h, trend15, trend1h, close: candle.close };
+  return { boll, rsi, kdj, sr, squeeze, atr, volRatio, rsi5, rsi5Prev, rsi15, rsi1h, trend1m, trend15, trend1h, close: candle.close };
 }
 
 function scoreSignal(type, candle, ind) {
-  const { boll, rsi, kdj, sr, volRatio, rsi5, rsi15 } = ind;
+  const { boll, rsi, kdj, sr, volRatio, rsi5, rsi5Prev, rsi15 } = ind;
   const close = candle.close, open = candle.open;
   const reasons = [];
   let score = 0;
@@ -245,21 +256,31 @@ function scoreSignal(type, candle, ind) {
 
     if (rsi15 !== null && rsi15 <= 35) { score += 1; reasons.push({ t:`15m RSI ${rsi15.toFixed(1)} 偏低`, p:'+1' }); }
 
-    if (boll && close <= boll.lower * 1.001) {
-      score += 2; reasons.push({ t:'1m 触及布林下轨', p:'+2' });
-      if (lowerWick / range >= 0.35 || close > open) strongConfirm = true;
+    if (boll && candle.low <= boll.lower && close >= boll.lower && close <= boll.lower * 1.001) {
+      score += 2; reasons.push({ t:'刺破布林下轨后收回', p:'+2' });
+      if (lowerWick / range >= 0.35 && (volRatio >= 1.2 || close > open)) strongConfirm = true;
+    } else if (boll && close < boll.lower * 0.999) {
+      reasons.push({ t:'收在布林下轨外，禁止做多', p:'' });
     }
     if (ind.squeeze) reasons.push({ t:'布林带挤压 · 预期突破', p:'' });
 
-    if (kdj && kdj.j <= 5) { score += 1.5; strongConfirm = true; reasons.push({ t:`KDJ J=${kdj.j.toFixed(1)} 超卖`, p:'+1.5' }); }
+    if (kdj && kdj.j <= 5) { score += 1.5; reasons.push({ t:`KDJ J=${kdj.j.toFixed(1)} 超卖`, p:'+1.5' }); }
     if (kdj && kdj.k > kdj.d && kdj.prevK <= kdj.prevD && kdj.j < 30) { score += 1; reasons.push({ t:'KDJ 低位金叉', p:'+1' }); }
 
     if (sr && Math.abs(close - sr.support) / sr.support <= 0.0008) { score += 1.5; reasons.push({ t:'接近支撑位', p:'+1.5' }); }
-    if (rsi5 !== null && rsi5 <= 40) { score += 1; reasons.push({ t:`5m RSI ${rsi5.toFixed(1)} 低位共振`, p:'+1' }); }
+
+    if (rsi5 !== null) {
+      if (rsi5 <= 30) { score -= 1.5; reasons.push({ t:`5m RSI ${rsi5.toFixed(1)} 低位空头强，抄底风险`, p:'-1.5' }); }
+      else if (rsi5Prev !== null && rsi5Prev <= 30 && rsi5 > rsi5Prev) {
+        score += 1; reasons.push({ t:'5m RSI 低位拐头', p:'+1' });
+        if (close > open) strongConfirm = true;
+      }
+    }
+
     if (volRatio >= 1.2) { score += 1; reasons.push({ t:`成交量放大 ${volRatio.toFixed(1)}x`, p:'+1' }); }
     if (close > open) { score += 1; reasons.push({ t:'K线实体收阳确认', p:'+1' }); }
 
-    if (!strongConfirm && volRatio >= 1.2 && sr && Math.abs(close - sr.support) / sr.support <= 0.0012 && lowerWick / range >= 0.3) {
+    if (!strongConfirm && volRatio >= 1.2 && sr && Math.abs(close - sr.support) / sr.support <= 0.0012 && lowerWick / range >= 0.35) {
       strongConfirm = true;
     }
   } else {
@@ -269,41 +290,53 @@ function scoreSignal(type, candle, ind) {
 
     if (rsi15 !== null && rsi15 >= 65) { score += 1; reasons.push({ t:`15m RSI ${rsi15.toFixed(1)} 偏高`, p:'+1' }); }
 
-    if (boll && close >= boll.upper * 0.999) {
-      score += 2; reasons.push({ t:'1m 触及布林上轨', p:'+2' });
-      if (upperWick / range >= 0.35 || close < open) strongConfirm = true;
+    if (boll && candle.high >= boll.upper && close <= boll.upper && close >= boll.upper * 0.999) {
+      score += 2; reasons.push({ t:'刺破布林上轨后收回', p:'+2' });
+      if (upperWick / range >= 0.35 && (volRatio >= 1.2 || close < open)) strongConfirm = true;
+    } else if (boll && close > boll.upper * 1.001) {
+      reasons.push({ t:'收在布林上轨外，禁止做空', p:'' });
     }
     if (ind.squeeze) reasons.push({ t:'布林带挤压 · 预期突破', p:'' });
 
-    if (kdj && kdj.j >= 80) { score += 1.5; strongConfirm = true; reasons.push({ t:`KDJ J=${kdj.j.toFixed(1)} 超买`, p:'+1.5' }); }
+    if (kdj && kdj.j >= 80) { score += 1.5; reasons.push({ t:`KDJ J=${kdj.j.toFixed(1)} 超买`, p:'+1.5' }); }
     if (kdj && kdj.k < kdj.d && kdj.prevK >= kdj.prevD && kdj.j > 70) { score += 1; reasons.push({ t:'KDJ 高位死叉', p:'+1' }); }
 
     if (sr && Math.abs(close - sr.resistance) / sr.resistance <= 0.0008) { score += 1.5; reasons.push({ t:'接近阻力位', p:'+1.5' }); }
-    if (rsi5 !== null && rsi5 >= 60) { score += 1; reasons.push({ t:`5m RSI ${rsi5.toFixed(1)} 高位共振`, p:'+1' }); }
+
+    if (rsi5 !== null) {
+      if (rsi5 >= 70) { score -= 1.5; reasons.push({ t:`5m RSI ${rsi5.toFixed(1)} 高位多头强，做空风险`, p:'-1.5' }); }
+      else if (rsi5Prev !== null && rsi5Prev >= 70 && rsi5 < rsi5Prev) {
+        score += 1; reasons.push({ t:'5m RSI 高位拐头', p:'+1' });
+        if (close < open) strongConfirm = true;
+      }
+    }
+
     if (volRatio >= 1.2) { score += 1; reasons.push({ t:`成交量放大 ${volRatio.toFixed(1)}x`, p:'+1' }); }
     if (close < open) { score += 1; reasons.push({ t:'K线实体收阴确认', p:'+1' }); }
 
-    if (!strongConfirm && volRatio >= 1.2 && sr && Math.abs(close - sr.resistance) / sr.resistance <= 0.0012 && upperWick / range >= 0.3) {
+    if (!strongConfirm && volRatio >= 1.2 && sr && Math.abs(close - sr.resistance) / sr.resistance <= 0.0012 && upperWick / range >= 0.35) {
       strongConfirm = true;
     }
   }
   return { score, reasons, strongConfirm };
 }
 
-function evaluateThreshold(type, baseScore, ind, strongConfirm) {
+function evaluateThreshold(type, ind, strongConfirm) {
   let need = 6.0;
   const notes = [];
-  if (!strongConfirm) { need += 1.0; notes.push('无强确认 +1.0门槛'); }
+  if (!strongConfirm) { need += 1.0; notes.push('无强确认 +1.0'); }
   const against15 = (type === 'long' && ind.trend15 === 'short') || (type === 'short' && ind.trend15 === 'long');
   const against1h = (type === 'long' && ind.trend1h === 'short') || (type === 'short' && ind.trend1h === 'long');
-  if (against15) { need += 0.5; notes.push('逆15m趋势 +0.5'); }
-  if (against15 && against1h) { need += 0.5; notes.push('同时逆1h趋势 +0.5'); }
-  if (state.cautious) { need += 0.5; notes.push('连亏谨慎期 +0.5'); }
+  const against1m = (type === 'long' && ind.trend1m === 'short') || (type === 'short' && ind.trend1m === 'long');
+  if (against15) { need += 1.0; notes.push('逆15m +1.0'); }
+  if (against1h) { need += 1.0; notes.push('逆1h +1.0'); }
+  if (against1m) { need += 1.5; notes.push('逆1m趋势 +1.5'); }
+  if (state.lossStreak >= 2) { need += 1.5; notes.push('连亏谨慎 +1.5'); }
   const atr = ind.atr || 1;
   let chase = false;
   if (type === 'long' && ind.boll && ind.close < ind.boll.mid && (ind.boll.mid - ind.close) > atr * 1.2) chase = true;
   if (type === 'short' && ind.boll && ind.close > ind.boll.mid && (ind.close - ind.boll.mid) > atr * 1.2) chase = true;
-  if (chase) { need += 0.5; notes.push('追价风险 +0.5'); }
+  if (chase) { need += 1.0; notes.push('追价风险 +1.0'); }
   return { need, notes };
 }
 
@@ -316,8 +349,18 @@ function saveHistory() {
   try { localStorage.setItem(HISTORY_KEY, JSON.stringify(state.signals.slice(0, MAX_SIGNALS))); } catch (e) {}
 }
 function updateCautious() {
-  const settled = state.signals.filter(s => s.settled).slice(0, 2);
-  state.cautious = settled.length >= 2 && settled.every(s => s.result === 'lose');
+  const settled = state.signals.filter(s => s.settled).slice(0, 3);
+  let streak = 0;
+  for (const s of settled) { if (s.result === 'lose') streak++; else break; }
+  state.lossStreak = streak;
+  state.cautious = streak >= 2;
+  if (streak >= 3) {
+    const lastLose = settled.find(s => s.result === 'lose');
+    const t = lastLose && lastLose.settleTime ? lastLose.settleTime : Date.now();
+    state.pausedUntil = Math.max(state.pausedUntil || 0, t + 30 * 60 * 1000);
+  } else if (streak < 2) {
+    state.pausedUntil = 0;
+  }
 }
 
 function settleSignals() {
@@ -325,8 +368,10 @@ function settleSignals() {
   let changed = false;
   for (const s of state.signals) {
     if (s.settled) continue;
-    if (now >= s.settleTime && state.price !== null) {
-      s.settlePrice = state.price;
+    if (now >= s.settleTime) {
+      const sp = state.markPrice || state.price;
+      if (sp === null) continue;
+      s.settlePrice = sp;
       s.settled = true;
       const diff = s.settlePrice - s.openPrice;
       const pct = diff / s.openPrice;
@@ -343,36 +388,86 @@ function tryCreateSignal(candle) {
   if (state.candles.length < 35) return;
   const ind = buildIndicators(candle);
   if (!ind.boll || ind.rsi === null || !ind.kdj || !ind.sr) return;
-  const ls = scoreSignal('long', candle, ind);
-  const ss = scoreSignal('short', candle, ind);
-  const lTh = evaluateThreshold('long', ls.score, ind, ls.strongConfirm);
-  const sTh = evaluateThreshold('short', ss.score, ind, ss.strongConfirm);
+
+  let ls = scoreSignal('long', candle, ind);
+  let ss = scoreSignal('short', candle, ind);
+
+  if (ind.boll && ind.close < ind.boll.lower * 0.999) {
+    ls = { score: -99, reasons: [{ t:'收在布林下轨外，禁止做多', p:'' }], strongConfirm: false };
+  }
+  if (ind.boll && ind.close > ind.boll.upper * 1.001) {
+    ss = { score: -99, reasons: [{ t:'收在布林上轨外，禁止做空', p:'' }], strongConfirm: false };
+  }
+
+  const lTh = evaluateThreshold('long', ind, ls.strongConfirm);
+  const sTh = evaluateThreshold('short', ind, ss.strongConfirm);
+
   const pType = (ls.score - lTh.need) >= (ss.score - sTh.need) ? 'long' : 'short';
   const pScore = pType === 'long' ? ls : ss;
   const pTh = pType === 'long' ? lTh : sTh;
-  state.lastPreview = { type: pType, score: pScore.score, need: pTh.need, notes: pTh.notes, strongConfirm: pScore.strongConfirm, reasons: pScore.reasons, ind };
-  renderPreview();
+
+  state.lastPreview = {
+    type: pType,
+    score: pScore.score,
+    need: pTh.need,
+    notes: pTh.notes.slice(),
+    strongConfirm: pScore.strongConfirm,
+    reasons: pScore.reasons,
+    ind
+  };
+
+  if (Date.now() < state.pausedUntil) {
+    state.lastPreview.notes.push('连续亏损暂停观察至 ' + fmtShort(state.pausedUntil));
+    renderPreview();
+    return;
+  }
 
   let type = null;
   if (ls.score >= lTh.need && ls.strongConfirm) type = 'long';
   else if (ss.score >= sTh.need && ss.strongConfirm) type = 'short';
-  if (!type) return;
-  if (candle.openTime === state.lastSignalCandle) return;
+  if (!type) { renderPreview(); return; }
+
+  const against15 = (type === 'long' && ind.trend15 === 'short') || (type === 'short' && ind.trend15 === 'long');
+  const against1h = (type === 'long' && ind.trend1h === 'short') || (type === 'short' && ind.trend1h === 'long');
+  const against1m = (type === 'long' && ind.trend1m === 'short') || (type === 'short' && ind.trend1m === 'long');
+  const sigStrong = type === 'long' ? ls.strongConfirm : ss.strongConfirm;
+  if ((against15 || against1h || against1m || state.lossStreak >= 2) && !sigStrong) {
+    renderPreview();
+    return;
+  }
+
+  if (candle.openTime === state.lastSignalCandle) { renderPreview(); return; }
+  if (state.signals.find(s => !s.settled)) { renderPreview(); return; }
   state.lastSignalCandle = candle.openTime;
-  if (state.signals.find(s => !s.settled)) return;
 
   const sig = type === 'long' ? ls : ss;
   const th = type === 'long' ? lTh : sTh;
   const openTime = Date.now();
   const atr = ind.atr || 1;
-  const entryLow = type === 'long' ? candle.close - atr * 0.15 : candle.close - atr * 0.1;
-  const entryHigh = type === 'long' ? candle.close + atr * 0.1 : candle.close + atr * 0.15;
+  const openPrice = state.markPrice || state.price || candle.close;
+  const entryLow = type === 'long' ? openPrice - atr * 0.15 : openPrice - atr * 0.1;
+  const entryHigh = type === 'long' ? openPrice + atr * 0.1 : openPrice + atr * 0.15;
+
   const record = {
-    id: Date.now() + Math.random(), type, score: sig.score, need: th.need, max: 14,
-    strongConfirm: sig.strongConfirm, reasons: sig.reasons, notes: th.notes,
-    openPrice: candle.close, entryLow, entryHigh, openTime,
-    settleTime: openTime + 10 * 60 * 1000, settlePrice: null, settled: false, result: null, pnl: null
+    id: Date.now() + Math.random(),
+    type,
+    score: sig.score,
+    need: th.need,
+    max: 14,
+    strongConfirm: sig.strongConfirm,
+    reasons: sig.reasons,
+    notes: th.notes,
+    openPrice,
+    entryLow,
+    entryHigh,
+    openTime,
+    settleTime: openTime + 10 * 60 * 1000,
+    settlePrice: null,
+    settled: false,
+    result: null,
+    pnl: null
   };
+
   state.signals.unshift(record);
   if (state.signals.length > MAX_SIGNALS) state.signals.pop();
   saveHistory();
@@ -409,8 +504,10 @@ function renderPreview() {
   const tags = [];
   if (p.strongConfirm) tags.push('<span class="tag ok">强确认</span>');
   else tags.push('<span class="tag warn">弱确认</span>');
-  if (state.cautious) tags.push('<span class="tag bad">连亏谨慎期</span>');
+  if (state.lossStreak >= 2) tags.push(`<span class="tag bad">连亏${state.lossStreak}单</span>`);
+  if (state.pausedUntil > Date.now()) tags.push(`<span class="tag bad">暂停至${fmtShort(state.pausedUntil)}</span>`);
   if (p.notes && p.notes.length) tags.push(`<span class="tag warn">${p.notes.join(' / ')}</span>`);
+
   if (p.score >= p.need && p.strongConfirm) el.innerHTML = `达标信号 · <b>${dir}</b> · 评分 <b>${p.score.toFixed(1)}/14</b> / 门槛 <b>${p.need.toFixed(1)}</b> ${tags.join('')}`;
   else if (p.score >= 5.0) el.innerHTML = `观察/一般信号 · <b>${dir}</b> · 评分 <b>${p.score.toFixed(1)}/14</b> / 需 <b>${p.need.toFixed(1)}</b> ${tags.join('')}`;
   else el.innerHTML = `当前观望 · ${dir}方向评分 <b>${p.score.toFixed(1)}/14</b> ${tags.join('')}`;
@@ -440,7 +537,7 @@ function renderIndicatorsUI(candle) {
   if (ind.rsi !== null) $('rsiVal').textContent = ind.rsi.toFixed(1);
   if (ind.kdj) $('kdjVal').textContent = ind.kdj.j.toFixed(1);
   if (ind.boll) $('bollVal').textContent = `${fmt2(ind.boll.upper)} / ${fmt2(ind.boll.mid)} / ${fmt2(ind.boll.lower)}`;
-  $('trendVal').textContent = `15m:${ind.trend15} / 1h:${ind.trend1h}`;
+  $('trendVal').textContent = `1m:${ind.trend1m} / 15m:${ind.trend15} / 1h:${ind.trend1h}`;
   $('mtfVal').textContent = `${ind.rsi15 !== null ? ind.rsi15.toFixed(1) : '--'} / ${ind.rsi1h !== null ? ind.rsi1h.toFixed(1) : '--'}`;
   $('atrVal').textContent = `${ind.atr ? ind.atr.toFixed(2) : '--'} / ${ind.squeeze ? '挤压' : '正常'}`;
 }
